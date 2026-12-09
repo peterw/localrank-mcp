@@ -7,4 +7,6 @@ services:
       - "${PORT:-8000}:8000"
     environment:
       - LOCALRANK_API_URL=${LOCALRANK_API_URL:-https://api.localrank.so}
+      - LOCALRANK_MCP_PUBLIC_URL=${LOCALRANK_MCP_PUBLIC_URL:-https://localrankmcp.applikuapp.com}
+      - LOCALRANK_OAUTH_DB=${LOCALRANK_OAUTH_DB:-/tmp/localrank-oauth.sqlite}
       - PORT=8000

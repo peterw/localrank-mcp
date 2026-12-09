@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "localrank",
+  "version": "0.3.0",
+  "description": "Google Maps rank tracking, GBP audits, citations, and client reports for local SEO agencies.",
+  "author": {
+    "name": "LocalRank",
+    "url": "https://localrank.so"
+  },
+  "homepage": "https://localrank.so",
+  "repository": "https://github.com/peterw/localrank-mcp",
+  "license": "MIT",
+  "keywords": ["local-seo", "google-maps", "mcp", "citations", "gbp"]
+}
