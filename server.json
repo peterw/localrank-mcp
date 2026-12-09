@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.peterw/localrank-mcp",
+  "title": "LocalRank",
+  "description": "Google Maps rank tracking, GBP audits, citations, and client reports for local SEO agencies.",
+  "version": "0.3.0",
+  "websiteUrl": "https://localrank.so",
+  "repository": {
+    "url": "https://github.com/peterw/localrank-mcp",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://localrankmcp.applikuapp.com/mcp"
+    },
+    {
+      "type": "sse",
+      "url": "https://localrankmcp.applikuapp.com/sse"
+    }
+  ]
+}

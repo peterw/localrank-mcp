@@ -2,19 +2,22 @@
 """
 LocalRank MCP Server - mostly read-only API access for AI agents
 
-Supports both stdio (Claude Desktop) and HTTP/SSE (Claude.ai web) transports.
-- stdio: Uses LOCALRANK_API_KEY env var
-- HTTP/SSE: Uses API key from query param (?api_key=lr_xxx) or OAuth Bearer token
+Transports:
+- stdio: LOCALRANK_API_KEY env var (Claude Desktop)
+- Streamable HTTP at /mcp: OAuth 2.1 (Claude, ChatGPT) or API key header
+- Legacy SSE at /sse: existing ?api_key= connectors keep working
 """
 import os
 import json
 import base64
 import asyncio
 import logging
-from contextvars import ContextVar
 from urllib.parse import urlencode
 import httpx
 from mcp.server import Server
+from mcp.server.models import InitializationOptions
+from mcp.server.stdio import stdio_server
+from mcp.server import NotificationOptions
 from mcp.types import (
     GetPromptResult,
     ImageContent,
@@ -22,41 +25,34 @@ from mcp.types import (
     PromptArgument,
     PromptMessage,
     TextContent,
-    Tool,
 )
 from .citations_write import ensure_citation_business, ensure_citation_business_batch, to_json
 from .scan_write import create_scan_run
 from .client_report_links import business_records, client_report_link, list_client_report_links
+from .context import (
+    CLIENT_VERSION,
+    client_user_agent,
+    current_api_key,
+    current_scopes,
+    current_token,
+    current_tool,
+    get_transport,
+    set_transport,
+)
+from .http import serve_http
+from .tools import WRITE, WRITE_TOOLS, canonical_tool_name, mcp_tools
 
 API_BASE = os.getenv("LOCALRANK_API_URL", "https://api.localrank.so")
 APP_BASE = os.getenv("LOCALRANK_APP_URL", "https://app.localrank.so")
 API_KEY = os.getenv("LOCALRANK_API_KEY", "")  # For stdio mode
 PORT = int(os.getenv("PORT", "8000"))
+PUBLIC_BASE = os.getenv("LOCALRANK_MCP_PUBLIC_URL", "https://localrankmcp.applikuapp.com")
+OAUTH_DB_PATH = os.getenv("LOCALRANK_OAUTH_DB", "/tmp/localrank-oauth.sqlite")
 logging.basicConfig(
     level=os.getenv("LOCALRANK_MCP_LOG_LEVEL", "INFO").upper(),
     format="%(message)s",
 )
 logger = logging.getLogger("localrank_mcp")
-
-# Context vars for HTTP mode auth
-current_token: ContextVar[str] = ContextVar("current_token", default="")
-current_api_key: ContextVar[str] = ContextVar("current_api_key", default="")
-# Usage attribution: every API request carries the tool name and transport in
-# its User-Agent, which the backend access log already records (Axiom field
-# `user_agent`). Query: user_agent startswith "localrank-mcp/".
-current_tool: ContextVar[str] = ContextVar("current_tool", default="")
-CLIENT_VERSION = "0.2.0"
-_transport = "stdio"
-
-
-def set_transport(name: str) -> None:
-    global _transport
-    _transport = name
-
-
-def client_user_agent() -> str:
-    tool = current_tool.get() or "none"
-    return f"localrank-mcp/{CLIENT_VERSION} (transport={_transport}; tool={tool})"
 
 server = Server("localrank")
 
@@ -71,7 +67,10 @@ def get_auth_headers() -> dict:
     elif API_KEY:
         return {"Authorization": f"Api-Key {API_KEY}"}
     else:
-        raise ValueError("No authentication provided. Use ?api_key=lr_xxx in URL.")
+        raise ValueError(
+            "No authentication provided. Connect with OAuth, or send an API key in the "
+            "Authorization: Api-Key header (legacy ?api_key= still works)."
+        )
 
 
 def request_headers() -> dict:
@@ -110,374 +109,8 @@ def api_get_binary(endpoint: str) -> bytes:
 
 @server.list_tools()
 async def list_tools():
-    return [
-        Tool(
-            name="list_scans",
-            description="List rank tracking scans. Filter by business_name to find a specific client. Returns view_url, embed_url, and PNG/JPG map-grid image URLs for visual reports.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "integer", "description": "Max scans to return (default 10, max 50)"},
-                    "business_name": {"type": "string", "description": "Filter by business name (partial match)"}
-                }
-            }
-        ),
-        Tool(
-            name="get_scan",
-            description="Get ranking details for a scan. Returns keyword rankings, view_url/embed_url, and PNG/JPG map-grid image URLs for reports.",
-            inputSchema={
-                "type": "object",
-                "properties": {"scan_id": {"type": "string", "description": "The scan UUID"}},
-                "required": ["scan_id"]
-            }
-        ),
-        Tool(
-            name="create_scan_run",
-            description="Limited write tool. Starts a scan via /api/scans/ with request validation and a recent-duplicate guardrail.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_uuid": {"type": "string", "description": "Target business UUID"},
-                    "keywords": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Keyword list for the scan (1-10 items)"
-                    },
-                    "scanType": {"type": "string", "description": "Optional: one-time (default) or repeating"},
-                    "frequency": {"type": "string", "description": "Required when scanType is repeating"},
-                    "pinCount": {"type": "integer", "description": "Optional pin count (default 35, must be >=1)"},
-                    "radius": {"type": "number", "description": "Optional radius (default 5.0, must be >0)"},
-                    "test_mode": {"type": "boolean", "description": "Optional test mode flag passed to scan create"},
-                    "duplicate_window_minutes": {
-                        "type": "integer",
-                        "description": "Optional recent duplicate window in minutes (default 30)"
-                    },
-                    "allow_duplicate_recent": {
-                        "type": "boolean",
-                        "description": "Optional override to allow a duplicate run inside the recent window"
-                    }
-                },
-                "required": ["business_uuid", "keywords"]
-            }
-        ),
-        Tool(
-            name="list_citations",
-            description="List citations for businesses. Use business_name to filter.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_name": {"type": "string", "description": "Filter by business name (partial match)"}
-                }
-            }
-        ),
-        Tool(
-            name="list_businesses",
-            description="List all clients/businesses being tracked. Use search to find specific client by name.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "search": {"type": "string", "description": "Search by business name"}
-                }
-            }
-        ),
-        Tool(
-            name="ensure_citation_business",
-            description="Limited write tool. Reuses an exact citation business match if one exists, creates a new citation business only when search finds nothing, and can optionally start a citation buildout.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_name": {"type": "string", "description": "Exact business name"},
-                    "address": {"type": "string", "description": "Exact business address"},
-                    "phone": {"type": "string", "description": "Exact business phone number"},
-                    "website": {"type": "string", "description": "Business website"},
-                    "description": {"type": "string", "description": "Optional business description"},
-                    "location_name": {"type": "string", "description": "Optional first location name"},
-                    "location_data": {"type": "object", "description": "Optional extra first-location fields like city/state/hours"},
-                    "start_buildout": {"type": "boolean", "description": "Set true to start a limited citation buildout"},
-                    "requested_citations": {"type": "integer", "description": "Optional requested citation count (must be >= 1)."}
-                },
-                "required": ["business_name", "address", "phone", "website"]
-            }
-        ),
-        Tool(
-            name="ensure_citation_business_batch",
-            description="Batch citation write tool for multiple locations. Applies the same guardrails as ensure_citation_business to each item. Hard-capped to 10 items per call.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "items": {
-                        "type": "array",
-                        "description": "List of businesses/locations to process in one request (max 10)",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "business_name": {"type": "string", "description": "Exact business name"},
-                                "address": {"type": "string", "description": "Exact business address"},
-                                "phone": {"type": "string", "description": "Exact business phone number"},
-                                "website": {"type": "string", "description": "Business website"},
-                                "description": {"type": "string", "description": "Optional business description"},
-                                "location_name": {"type": "string", "description": "Optional first location name"},
-                                "location_data": {"type": "object", "description": "Optional extra first-location fields"},
-                                "start_buildout": {"type": "boolean", "description": "Optional per-item override"},
-                                "requested_citations": {"type": "integer", "description": "Optional per-item requested citations (must be >= 1)"}
-                            },
-                            "required": ["business_name", "address", "phone", "website"]
-                        }
-                    },
-                    "start_buildout": {"type": "boolean", "description": "Default start_buildout for items missing it"},
-                    "requested_citations": {"type": "integer", "description": "Default requested citations for items missing it"},
-                    "max_total_requested_citations": {
-                        "type": "integer",
-                        "description": "Optional cross-item cap for requested citations in this batch"
-                    }
-                },
-                "required": ["items"]
-            }
-        ),
-        Tool(
-            name="list_review_campaigns",
-            description="List all review collection campaigns",
-            inputSchema={"type": "object", "properties": {}}
-        ),
-        Tool(
-            name="get_review_campaign",
-            description="Get details for a specific review campaign including analytics",
-            inputSchema={
-                "type": "object",
-                "properties": {"campaign_id": {"type": "integer", "description": "The campaign ID"}},
-                "required": ["campaign_id"]
-            }
-        ),
-        Tool(
-            name="list_gmb_locations",
-            description="List all connected Google My Business locations",
-            inputSchema={"type": "object", "properties": {}}
-        ),
-        Tool(
-            name="list_gmb_reviews",
-            description="List reviews for a GMB location",
-            inputSchema={
-                "type": "object",
-                "properties": {"location_id": {"type": "string", "description": "The GMB location ID"}},
-                "required": ["location_id"]
-            }
-        ),
-        Tool(
-            name="client_report",
-            description="Generate a client report comparing recent scans. Shows ranking changes, wins (improved), drops (declined), the visual map URL, and attaches the latest heat map image. Perfect for sending to clients.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_name": {"type": "string", "description": "Client business name to search for"},
-                    "include_map_image": {"type": "boolean", "description": "Attach the latest heat map image (default true)"}
-                },
-                "required": ["business_name"]
-            }
-        ),
-        Tool(
-            name="get_client_report_link",
-            description="Limited write tool. Get the permanent client report link for a business, turning it on if needed. The URL never changes and always shows the newest completed scan, so it can go into a recurring client email once. Clients need no login. Returns url, live, latest_scan_date, next_scan_date (null = no scan scheduled, so the link will not update on its own) and email_draft (ready subject and body; LocalRank never sends it).",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business": {"type": "string", "description": "Business UUID (from list_businesses) or exact business name"}
-                },
-                "required": ["business"]
-            }
-        ),
-        Tool(
-            name="list_client_report_links",
-            description="Read-only. Every business with a live client report link, each with url, latest_scan_date, next_scan_date (null = no scan scheduled, so that link will not update on its own) and email_draft (ready subject and body). Use this for the monthly client send: one call gives every client's link and email. LocalRank never sends the emails.",
-            inputSchema={
-                "type": "object",
-                "properties": {}
-            }
-        ),
-        Tool(
-            name="disable_client_report_link",
-            description="Limited write tool. Turn off a business's client report link. The old URL then shows 'This report is no longer available'. get_client_report_link afterwards makes a new URL.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business": {"type": "string", "description": "Business UUID (from list_businesses) or exact business name"}
-                },
-                "required": ["business"]
-            }
-        ),
-        Tool(
-            name="get_ranking_changes",
-            description="Get all clients with ranking drops or improvements. Use to quickly find which clients need attention.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "type": {"type": "string", "description": "Filter: 'drops' for declined, 'wins' for improved, 'all' for both (default)"}
-                }
-            }
-        ),
-        Tool(
-            name="get_recommendations",
-            description="Get recommendations for how to help a client rank better. Analyzes their data and suggests LocalRank features to use: more keywords, review campaigns, citation building, GBP optimization, etc.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_name": {"type": "string", "description": "Client business name to analyze"}
-                },
-                "required": ["business_name"]
-            }
-        ),
-        Tool(
-            name="get_competitors",
-            description="See who's outranking your client for each keyword. Shows top competitors and their positions.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_name": {"type": "string", "description": "Client business name to analyze"}
-                },
-                "required": ["business_name"]
-            }
-        ),
-        Tool(
-            name="get_win_stories",
-            description="Find your biggest client wins - clients with the most ranking improvements. Perfect for case studies and sales conversations.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "integer", "description": "Number of top wins to return (default 5)"}
-                }
-            }
-        ),
-        Tool(
-            name="get_at_risk_clients",
-            description="Identify clients who might churn - ranking drops, no recent scans, declining engagement. Catch them before they cancel.",
-            inputSchema={
-                "type": "object",
-                "properties": {}
-            }
-        ),
-        Tool(
-            name="portfolio_summary",
-            description="Get a complete overview of all your clients - total wins, drops, opportunities, and health metrics. Perfect for monthly reviews.",
-            inputSchema={
-                "type": "object",
-                "properties": {}
-            }
-        ),
-        Tool(
-            name="draft_client_email",
-            description="Generate a monthly update email for a client. Includes wins, current rankings, next steps, and attaches the latest heat map image. Ready to copy-paste and send.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_name": {"type": "string", "description": "Client business name"},
-                    "include_map_image": {"type": "boolean", "description": "Attach the latest heat map image (default true)"}
-                },
-                "required": ["business_name"]
-            }
-        ),
-        Tool(
-            name="find_quick_wins",
-            description="Find keywords ranking 11-20 that could be pushed to page 1 with a little effort. Easy wins to show value fast.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_name": {"type": "string", "description": "Client business name (optional - shows all clients if not provided)"}
-                }
-            }
-        ),
-        Tool(
-            name="renewal_pitch",
-            description="Generate a renewal pitch showing all value delivered since client started. Total ranking improvements, wins, and ROI justification.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_name": {"type": "string", "description": "Client business name"}
-                },
-                "required": ["business_name"]
-            }
-        ),
-        Tool(
-            name="suggest_content",
-            description="Suggest blog post and content ideas based on keywords the client is tracking. Helps upsell content services.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_name": {"type": "string", "description": "Client business name"}
-                },
-                "required": ["business_name"]
-            }
-        ),
-        Tool(
-            name="prioritize_today",
-            description="Get a prioritized list of what to work on today. Shows clients needing urgent attention, quick wins available, and scheduled tasks.",
-            inputSchema={
-                "type": "object",
-                "properties": {}
-            }
-        ),
-        Tool(
-            name="delegate_tasks",
-            description="Get a list of tasks that can be delegated to a VA or team member. Routine work that doesn't need agency owner attention.",
-            inputSchema={
-                "type": "object",
-                "properties": {}
-            }
-        ),
-        Tool(
-            name="get_boost_status",
-            description="Check the status of LocalBoost, SuperBoost, and ContentBoost for a client. Shows citations built, backlinks created, and content published.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_name": {"type": "string", "description": "Client business name"}
-                },
-                "required": ["business_name"]
-            }
-        ),
-        Tool(
-            name="list_boost_activity",
-            description="Get recent boost activity across all clients - citations submitted, content published, optimizations made. Great for showing clients what you're doing for them.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "business_name": {"type": "string", "description": "Filter by business name (optional)"},
-                    "limit": {"type": "integer", "description": "Max activities to return (default 20)"}
-                }
-            }
-        ),
-        Tool(
-            name="run_audit",
-            description="Run a GMB audit on a Google Maps business URL. Analyzes reviews, ratings, response rates, and provides actionable insights. Costs 500 credits. Returns audit_id and share_url.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "gmb_url": {"type": "string", "description": "Google Maps business URL (e.g., https://www.google.com/maps/place/...)"}
-                },
-                "required": ["gmb_url"]
-            }
-        ),
-        Tool(
-            name="get_audit",
-            description="Get the results of a GMB audit by audit ID. Returns detailed analysis including review stats, issues identified, and recommendations.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "audit_id": {"type": "string", "description": "The audit UUID"}
-                },
-                "required": ["audit_id"]
-            }
-        ),
-        Tool(
-            name="get_audit_pdf",
-            description="Download a PDF report for a completed audit. Returns the PDF as base64-encoded data.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "audit_id": {"type": "string", "description": "The audit UUID"}
-                },
-                "required": ["audit_id"]
-            }
-        ),
-    ]
+    return mcp_tools()
+
 
 
 PROMPTS = {
@@ -546,7 +179,7 @@ async def get_prompt(name: str, arguments: dict | None = None):
     missing = [arg for arg, _, required in spec["arguments"] if required and not arguments.get(arg)]
     if missing:
         raise ValueError(f"Missing argument: {', '.join(missing)}")
-    logger.info(json.dumps({"flow": "mcp_prompt", "prompt_name": name, "transport": _transport}))
+    logger.info(json.dumps({"flow": "mcp_prompt", "prompt_name": name, "transport": get_transport()}))
     return GetPromptResult(
         description=spec["description"],
         messages=[
@@ -741,7 +374,14 @@ def log_scan_run_tool_transaction(tool_name: str, outcome: str, payload: dict) -
 
 @server.call_tool()
 async def call_tool(name: str, arguments: dict):
+    name = canonical_tool_name(name)
     current_tool.set(name)
+    scopes = current_scopes.get()
+    if name in WRITE_TOOLS and scopes and WRITE not in scopes:
+        return [TextContent(
+            type="text",
+            text="This tool needs the write scope. Reconnect LocalRank and allow write access.",
+        )]
     try:
         if name == "list_scans":
             limit = min(arguments.get("limit", 10), 50)
@@ -2006,7 +1646,6 @@ async def call_tool(name: str, arguments: dict):
             return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
         elif name == "get_audit_pdf":
-            import base64
             audit_id = arguments.get("audit_id")
             if not audit_id:
                 return [TextContent(type="text", text="Error: audit_id is required")]
@@ -2039,10 +1678,6 @@ async def call_tool(name: str, arguments: dict):
 async def run_stdio():
     """Run server with stdio transport (for Claude Desktop)"""
     set_transport("stdio")
-    from mcp.server.stdio import stdio_server
-    from mcp.server.models import InitializationOptions
-    from mcp.server import NotificationOptions
-
     async with stdio_server() as (read_stream, write_stream):
         await server.run(
             read_stream,
@@ -2059,54 +1694,16 @@ async def run_stdio():
 
 
 def run_http():
-    """Run server with HTTP/SSE transport (for Claude.ai web)"""
-    set_transport("sse")
-    from mcp.server.sse import SseServerTransport
-    from starlette.applications import Starlette
-    from starlette.routing import Route
-    from starlette.responses import JSONResponse
-    import uvicorn
-
-    sse = SseServerTransport("/messages/")
-
-    async def handle_sse(request):
-        # Extract API key from query param or OAuth token from header
-        api_key = request.query_params.get("api_key", "")
-        if api_key:
-            current_api_key.set(api_key)
-        auth_header = request.headers.get("authorization", "")
-        if auth_header.lower().startswith("bearer "):
-            current_token.set(auth_header[7:])
-
-        async with sse.connect_sse(
-            request.scope, request.receive, request._send
-        ) as streams:
-            await server.run(
-                streams[0], streams[1], server.create_initialization_options()
-            )
-
-    async def handle_messages(request):
-        # Extract API key from query param or OAuth token from header
-        api_key = request.query_params.get("api_key", "")
-        if api_key:
-            current_api_key.set(api_key)
-        auth_header = request.headers.get("authorization", "")
-        if auth_header.lower().startswith("bearer "):
-            current_token.set(auth_header[7:])
-        await sse.handle_post_message(request.scope, request.receive, request._send)
-
-    async def health(request):
-        return JSONResponse({"status": "ok"})
-
-    app = Starlette(
-        routes=[
-            Route("/sse", endpoint=handle_sse),
-            Route("/messages/", endpoint=handle_messages, methods=["POST"]),
-            Route("/health", endpoint=health),
-        ]
+    """Run Streamable HTTP (/mcp) plus legacy SSE, with OAuth 2.1."""
+    set_transport("http")
+    serve_http(
+        server,
+        PORT,
+        public_base=PUBLIC_BASE,
+        api_base=API_BASE,
+        oauth_db_path=OAUTH_DB_PATH,
+        user_agent=client_user_agent(),
     )
-
-    uvicorn.run(app, host="0.0.0.0", port=PORT)
 
 
 def main():

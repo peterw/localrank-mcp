@@ -25,5 +25,6 @@
     "url": "git+https://github.com/peterw/localrank-mcp.git"
   },
   "homepage": "https://app.localrank.so/mcp",
-  "license": "MIT"
+  "license": "MIT",
+  "mcpName": "io.github.peterw/localrank-mcp"
 }

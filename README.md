@@ -6,13 +6,40 @@ Most tools are read-only. A few deliberately limited write tools start scans, bu
 
 ## Quick Start
 
-### Claude.ai (Web)
+Hosted MCP URL (Streamable HTTP): `https://localrankmcp.applikuapp.com/mcp`
+
+Create an API key at [app.localrank.so/mcp](https://app.localrank.so/mcp). Claude and ChatGPT connect with OAuth: they open a consent page and you paste that key once. The key is never required in the URL.
+
+Privacy policy: [localrank.so/privacy](https://localrank.so/privacy)
+
+### Claude (web and Desktop connectors)
 1. Go to [claude.ai/settings/connectors](https://claude.ai/settings/connectors)
 2. Click "Add custom connector"
 3. Name: `LOCALRANK`
-4. URL: Get your URL with API key from [app.localrank.so/mcp](https://app.localrank.so/mcp)
+4. URL: `https://localrankmcp.applikuapp.com/mcp`
+5. Complete the OAuth prompt and paste your LocalRank API key
 
-### Claude Desktop
+Existing SSE connectors that already use `https://localrankmcp.applikuapp.com/sse?api_key=...` keep working. New connectors should use `/mcp` and OAuth.
+
+### ChatGPT
+Add a connector / MCP app pointed at `https://localrankmcp.applikuapp.com/mcp`. ChatGPT discovers OAuth (PKCE, dynamic client registration or CIMD) and opens the same consent page.
+
+### Cursor and Grok Bot
+Install from the plugin marketplace, or add a custom MCP server:
+
+```json
+{
+  "mcpServers": {
+    "localrank": {
+      "url": "https://localrankmcp.applikuapp.com/mcp"
+    }
+  }
+}
+```
+
+Cursor/Grok Bot will run the OAuth consent flow. You can also send an API key as `Authorization: Api-Key lr_...` for local stdio-style setups.
+
+### Claude Desktop (stdio)
 Add to `~/Library/Application Support/Claude/claude_desktop_config.json`:
 
 ```json
@@ -91,12 +118,14 @@ duplicate guardrails as the MCP write tools below.
 
 ## Available Tools
 
+These names are aliases of existing tools (same API, same credits): `run_rank_grid_scan` (`create_scan_run`), `get_map_ranking` (`get_scan`), `list_competitors` (`get_competitors`), `audit_gbp` (`run_audit`), `get_local_seo_report` (`client_report`). `get_credit_balance` and `check_ai_visibility` are not exposed — LocalRank has no read-credits GET and no AI-visibility API.
+
 ### 📊 Core Data
 | Tool | Description |
 |------|-------------|
 | `list_scans` | List rank tracking scans. Filter by business_name. Includes visual map and PNG/JPG grid image URLs. |
 | `get_scan` | Get ranking details with visual map URLs and keyword-level PNG/JPG grid image URLs. |
-| `create_scan_run` | Limited scan write tool. Starts a scan with validation + duplicate guardrails. |
+| `create_scan_run` | Limited scan write tool. Starts a scan with validation + duplicate guardrails. Spends RankTracker credits unless test_mode is true. |
 | `list_businesses` | List all clients being tracked |
 | `list_citations` | List citations for businesses |
 | `ensure_citation_business` | Very limited single-business citation write tool. Reuses an exact business match, creates a new business only when search is empty, and can optionally start a buildout with the requested citation count. |
@@ -174,6 +203,7 @@ curl -H "Authorization: Api-Key YOUR_KEY" \
 | `get_ranking_changes` | All clients with ranking changes |
 | `get_recommendations` | How to help a client rank better (suggests SuperBoost, LocalBoost, etc.) |
 | `get_competitors` | Who's outranking your client per keyword |
+| `run_audit` | Run a GBP audit from a Google Maps URL. Costs 500 credits per run. |
 
 ### 💰 Agency Growth
 | Tool | Description |
